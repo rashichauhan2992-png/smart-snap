@@ -1,0 +1,153 @@
+!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Snap</title>
+<style>
+:root{color-scheme:light;--bg:#eef1f6;--card:#fff;--ink:#17213a;--mute:#5a657d;--line:#cbd2e0;--blue:#2747d9;--mark:#ffe45c}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121829;--card:#1b2338;--ink:#e8ecf6;--mute:#9ea8c0;--line:#343f5c;--blue:#8ea2ff;--mark:#5c5110}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:16px}
+h1{margin:8px 0 0;font-size:2rem}p{color:var(--mute);margin:4px 0 14px}
+input,select,button,.add{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px}
+.add{display:block;text-align:center;border:2px dashed var(--blue);padding:24px;cursor:pointer}
+.add:focus-within{outline:3px solid var(--mark)}
+.add input{position:absolute;opacity:0;width:1px}
+#q{width:100%;margin:12px 0}
+nav{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px}
+nav button{white-space:nowrap;cursor:pointer}
+nav button[aria-pressed=true]{background:var(--mark);font-weight:700}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;margin-top:8px}
+article{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
+article img{width:100%;height:180px;object-fit:cover;object-position:top;border-radius:6px}
+.date{background:var(--mark);padding:0 6px;border-radius:4px;margin-right:4px;font-size:.85rem}
+small{color:var(--mute);overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Smart Snap</h1>
+<p>Your screenshots are read and sorted on this device. They are never uploaded.</p>
+<label class="add">Add screenshots<input id="files" type="file" accept="image/*" multiple></label>
+<p id="status" role="status"></p>
+<input id="q" type="search" placeholder="Search words inside screenshots" aria-label="Search">
+<nav id="tabs"></nav>
+<div id="grid"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+// 1. Training examples for each category. Add your own words to improve accuracy.
+const SEEDS = {
+  "College notices": "notice college university students department principal circular exam schedule attendance semester hereby informed submission fee holiday hod campus",
+  "Maths": "solve equation integral derivative matrix theorem prove function limit sin cos tan log probability triangle angle value = + √ ∫ π ∑ ^",
+  "Programming": "def print import return class int void include printf scanf for while if else python java code error syntax function array string compile",
+  "Shopping": "price cart buy order delivery offer discount off rs ₹ mrp add to checkout payment amazon flipkart product rating shipping",
+  "Conversations": "hey hi hello bro lol ok okay haha thanks message typing online yesterday today call see you good morning night",
+  "Study material": "chapter unit definition introduction notes example explain types advantages process system theory diagram lecture syllabus"
+};
+const CATS = [...Object.keys(SEEDS), "Other"];
+const words = t => t.toLowerCase().match(/[a-z]{2,}|[=+√∫π∑^₹]/g) || [];
+const DATE = /\b(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|\d{1,2}(st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(\s+\d{4})?|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(st|nd|rd|th)?(,?\s+\d{4})?)\b/gi;
+let items = [], db, filter = "All";
+const $ = id => document.getElementById(id);
+
+// 2. Naive Bayes classifier. It also learns from the categories you correct.
+function classify(text) {
+  const docs = Object.entries(SEEDS).concat(items.filter(i => i.manual && i.cat !== "Other").map(i => [i.cat, i.text]));
+  const count = {}, total = {}, vocab = new Set();
+  for (const [c, t] of docs) for (const w of words(t)) {
+    (count[c] ||= new Map()).set(w, (count[c].get(w) || 0) + 1);
+    total[c] = (total[c] || 0) + 1; vocab.add(w);
+  }
+  const known = words(text).filter(w => vocab.has(w));
+  if (known.length < 2) return "Other";
+  let best = "Other", top = -Infinity;
+  for (const c in count) {
+    const score = known.reduce((s, w) => s + Math.log(((count[c].get(w) || 0) + 1) / (total[c] + vocab.size)), 0);
+    if (score > top) { top = score; best = c; }
+  }
+  return best;
+}
+
+// 3. Storage in the browser (IndexedDB), so data stays after closing.
+const open = () => new Promise((ok, no) => {
+  const r = indexedDB.open("smartsnap", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("shots", {keyPath: "id", autoIncrement: true});
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+const tx = (method, arg) => new Promise((ok, no) => {
+  const t = db.transaction("shots", "readwrite"), r = t.objectStore("shots")[method](arg);
+  t.oncomplete = () => ok(r.result); t.onabort = () => no(t.error);
+});
+
+// 4. Read text from each new image (OCR), classify it, save it.
+$("files").onchange = async e => {
+  const files = [...e.target.files], input = e.target;
+  input.disabled = true;
+  let worker, failed = 0;
+  try {
+    $("status").textContent = "Loading the text reader…";
+    worker = await Tesseract.createWorker("eng");
+    for (let n = 0; n < files.length; n++) {
+      const f = files[n];
+      if (items.some(i => i.name === f.name && i.size === f.size)) continue;
+      $("status").textContent = `Reading ${n + 1} of ${files.length}`;
+      try {
+        const text = (await worker.recognize(f)).data.text;
+        const item = {name: f.name, size: f.size, blob: f, text, cat: classify(text), dates: [...new Set(text.match(DATE) || [])]};
+        item.id = await tx("add", item);
+        items.push(item); render();
+      } catch { failed++; }
+    }
+    $("status").textContent = failed ? `Done. ${failed} could not be read or saved.` : "Done.";
+  } catch {
+    $("status").textContent = "The text reader could not load. Check your internet and try again.";
+  } finally {
+    await worker?.terminate();
+    input.disabled = false; input.value = "";
+  }
+};
+
+// 5. Show tabs and cards.
+const el = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+function render() {
+  $("tabs").replaceChildren(...["All", "Important dates", ...CATS].map(c => {
+    const n = items.filter(i => match(i, c)).length;
+    const b = el("button", {textContent: `${c} (${n})`, onclick: () => { filter = c; render(); }});
+    b.setAttribute("aria-pressed", c === filter); return b;
+  }));
+  const q = $("q").value.toLowerCase();
+  const shown = items.filter(i => match(i, filter) && (i.text + " " + i.name).toLowerCase().includes(q));
+  $("grid").replaceChildren(...shown.map(card));
+  if (!shown.length) $("grid").append(el("p", {textContent: items.length ? "No matches. Try another word or tab." : "Add a few screenshots to start."}));
+}
+const match = (i, c) => c === "All" || (c === "Important dates" ? i.dates.length > 0 : i.cat === c);
+function card(i) {
+  const a = el("article");
+  i.url ||= URL.createObjectURL(i.blob);
+  const link = el("a", {href: i.url, target: "_blank"});
+  link.append(el("img", {src: i.url, alt: i.name, loading: "lazy"}));
+  const sel = el("select", {ariaLabel: "Category"});
+  sel.append(...CATS.map(c => el("option", {textContent: c, selected: c === i.cat})));
+  sel.onchange = async () => {
+    i.cat = sel.value; i.manual = true;
+    const {url, ...saved} = i; await tx("put", saved); render();
+  };
+  const dates = el("div");
+  dates.append(...i.dates.map(d => el("span", {className: "date", textContent: d})));
+  const del = el("button", {textContent: "Delete", onclick: async () => {
+    if (del.textContent === "Delete") { del.textContent = "Tap again to delete"; return; }
+    await tx("delete", i.id); URL.revokeObjectURL(i.url);
+    items = items.filter(x => x !== i); render();
+  }});
+  a.append(link, sel, dates, el("small", {textContent: i.name}), del);
+  return a;
+}
+$("q").oninput = render;
+open().then(async d => { db = d; items = await tx("getAll"); render(); })
+  .catch(() => $("status").textContent = "Storage is blocked. Try a normal (not private) window.");
+</script>
+</body>
+</html>
